@@ -95,7 +95,7 @@ app.get('/api/v1/clients/:id', (req, res) => {
   const id = parseInt(req.params.id , 10);
   const { valid, messageObj } = validateId(id);
   if (!valid) {
-    res.status(400).send(messageObj);
+    return res.status(400).send(messageObj);
   }
   return res.status(200).send(db.prepare('select * from clients where id = ?').get(id));
 });
@@ -118,7 +118,7 @@ app.put('/api/v1/clients/:id', (req, res) => {
   const id = parseInt(req.params.id , 10);
   const { valid, messageObj } = validateId(id);
   if (!valid) {
-    res.status(400).send(messageObj);
+    return res.status(400).send(messageObj);
   }
 
   let { status, priority } = req.body;
@@ -127,7 +127,68 @@ app.put('/api/v1/clients/:id', (req, res) => {
 
   /* ---------- Update code below ----------*/
 
+  // 1. Check the status, if one was given
+  if (status !== undefined &&
+      status !== 'backlog' && status !== 'in-progress' && status !== 'complete') {
+    return res.status(400).send({
+      'message': 'Invalid status provided.',
+      'long_message': 'Status can only be one of the following: [backlog | in-progress | complete].',
+    });
+  }
 
+  // 2. Check the priority, if one was given
+  if (priority !== undefined) {
+    priority = parseInt(priority, 10);
+    const priorityCheck = validatePriority(priority);
+    if (!priorityCheck.valid) {
+      return res.status(400).send(priorityCheck.messageObj);
+    }
+    if (priority < 1) {
+      return res.status(400).send({
+        'message': 'Invalid priority provided.',
+        'long_message': 'Priority can only be positive integer.',
+      });
+    }
+  }
+
+  const oldStatus = client.status;
+  const oldPriority = client.priority;
+  const newStatus = status || oldStatus;
+  const statusChanged = newStatus !== oldStatus;
+
+  // 3. Only do work if something actually changes
+  if (statusChanged || priority !== undefined) {
+    const moveClient = db.transaction(() => {
+      // a) Close the gap in the lane the card is leaving
+      db.prepare(
+        'update clients set priority = priority - 1 where status = ? and priority > ? and id != ?'
+      ).run(oldStatus, oldPriority, id);
+
+      // b) Count the cards already in the lane the card is going to
+      const { total } = db.prepare(
+        'select count(*) as total from clients where status = ? and id != ?'
+      ).get(newStatus, id);
+
+      // c) Work out the new position (no priority given = bottom of the lane)
+      let newPriority = priority === undefined ? total + 1 : priority;
+      newPriority = Math.min(Math.max(newPriority, 1), total + 1);
+
+      // d) Make room by pushing the cards below it down one place
+      db.prepare(
+        'update clients set priority = priority + 1 where status = ? and priority >= ? and id != ?'
+      ).run(newStatus, newPriority, id);
+
+      // e) Save the moved card
+      db.prepare(
+        'update clients set status = ?, priority = ? where id = ?'
+      ).run(newStatus, newPriority, id);
+    });
+
+    moveClient();
+  }
+
+  // 4. Send back the updated list of clients
+  clients = db.prepare('select * from clients').all();
 
   return res.status(200).send(clients);
 });
